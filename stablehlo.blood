@@ -9,6 +9,8 @@ pub enum HloError {
     Unsupported { node: u64, op: Op }
     EmptyResult
     InvalidFold
+    InvalidWeight
+    InvalidReplicas
 }
 
 priv fn dims(xs: Vec<u64>) -> str { std.text.join(["$d" for d in xs], ", ") }
@@ -125,18 +127,22 @@ priv fn expression(mut s: str, id: u64, n: Node, f: Graph, dots: DotType) fails 
     }
 }
 
-priv fn hlo_body(f: Graph, dots: DotType, name: str) -> str fails { HloError } {
+priv fn hlo_body(f: Graph, dots: DotType, name: str, replicas: Option<u64>) -> str fails { HloError } {
     if f.outputs.is_empty() { fail HloError.EmptyResult }
     let inputs = ["%v${a.id}: ${ty(f.nodes[a.id].shape, "f32")}" for a in f.inputs]
     let s = "  func.func $name(${std.text.join(inputs, ", ")}) -> (${result_types(f)}) {\n"
     for id in 0..f.nodes.len() { expression(mut s, id, f.nodes[id], f, dots)? }
-    s.push("    return ${result_names(f)} : ${result_types(f)}\n  }\n")
+    let values = match replicas {
+        .None => result_names(f),
+        .Some(n) => weighted_outputs(mut s, f, n)?,
+    }
+    s.push("    return ${values} : ${result_types(f)}\n  }\n")
     s
 }
 
 /// Emit a single module from a blax graph. No tracing or differentiation happens in the host runtime.
 pub fn Graph.stablehlo(f: Graph, dots: DotType) -> str fails { HloError } {
-    let body = hlo_body(f, dots, "public @main")?
+    let body = hlo_body(f, dots, "public @main", .None)?
     "module {\n$body}\n"
 }
 
@@ -185,7 +191,7 @@ pub fn Graph.masked_fold_hlo(f: Graph, steps: u64, dots: DotType) -> str fails {
     params.push("%mask: tensor<${steps}xi1>")
     let out = result_types(f)
     let s = "module {\n"
-    s.push(hlo_body(f, dots, "private @step")?)
+    s.push(hlo_body(f, dots, "private @step", .None)?)
     s.push("  func.func public @main(${std.text.join(params, ", ")}) -> ($out) {\n")
     s.push("    %zero = stablehlo.constant dense<0> : tensor<i32>\n")
     s.push("    %loop:${k + 1} = stablehlo.while(${std.text.join(carry, ", ")}) : tensor<i32>, $out\n")
@@ -205,4 +211,47 @@ pub fn Graph.masked_fold_hlo(f: Graph, steps: u64, dots: DotType) -> str fails {
     s.push("      stablehlo.return %next, ${std.text.join(["%new#$i" for i in 0..k], ", ")} : tensor<i32>, $out\n    }\n")
     s.push("    return ${std.text.join(["%loop#${i + 1}" for i in 0..k], ", ")} : $out\n  }\n}\n")
     s
+}
+
+// The step returns a nonnegative scalar weight, then local means. Reuse the same
+// denominator for the loss and the ordinary gradients. Zero-weight batches must
+// supply finite values. Custom gradients and metrics need separate reductions.
+priv fn weighted_outputs(mut s: str, f: Graph, replicas: u64) -> str fails { HloError } {
+    if f.outputs.len() < 2 || !f.nodes[f.outputs[0].id].shape.is_empty() {
+        fail HloError.InvalidWeight
+    }
+    let group = dims([i for i in 0..replicas])
+    let weight = f.outputs[0].id
+    let results: Vec<str> = ["%sum0"]
+    for i in 0..f.outputs.len() {
+        let id = f.outputs[i].id
+        let t = ty(f.nodes[id].shape, "f32")
+        let val = "%v$id"
+        if i > 0 {
+            s.push("    %w$i = stablehlo.broadcast_in_dim %v$weight, dims = [] : (tensor<f32>) -> $t\n")
+            s.push("    %weighted$i = stablehlo.multiply $val, %w$i : $t\n")
+            val = "%weighted$i"
+        }
+        s.push("    %sum$i = \"stablehlo.all_reduce\"($val) <{replica_groups = dense<[[$group]]> : tensor<1x${replicas}xi64>}> ({\n")
+        s.push("    ^bb0(%x: tensor<f32>, %y: tensor<f32>):\n      %a = stablehlo.add %x, %y : tensor<f32>\n")
+        s.push("      stablehlo.return %a : tensor<f32>\n    }) : ($t) -> $t\n")
+        if i == 0 {
+            s.push("    %zero = stablehlo.constant dense<0.0> : tensor<f32>\n    %one = stablehlo.constant dense<1.0> : tensor<f32>\n")
+            s.push("    %pos = stablehlo.compare GT, %sum0, %zero, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>\n")
+            s.push("    %den = stablehlo.select %pos, %sum0, %one : tensor<i1>, tensor<f32>\n")
+        } else {
+            s.push("    %d$i = stablehlo.broadcast_in_dim %den, dims = [] : (tensor<f32>) -> $t\n")
+            s.push("    %mean$i = stablehlo.divide %sum$i, %d$i : $t\n")
+            results.push("%mean$i")
+        }
+    }
+    std.text.join(results, ", ")
+}
+
+/// Average the outputs of a replicated graph with a shared denominator. Output 0
+/// holds the local weight on entry to the reduction and the global weight on return.
+pub fn Graph.weighted_mean_hlo(f: Graph, replicas: u64, dots: DotType) -> str fails { HloError } {
+    if replicas < 2 { fail HloError.InvalidReplicas }
+    let body = hlo_body(f, dots, "public @main", .Some(replicas))?
+    "module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = $replicas : i32} {\n$body}\n"
 }

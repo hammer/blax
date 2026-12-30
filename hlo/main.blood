@@ -70,15 +70,41 @@ priv fn head() -> blax.Graph fails { blax.Error } {
     }?.simplify()?
 }
 
+// A local mean over active rows, with three outputs per row. Its weight is
+// the active row count. A replica with zero active rows contributes zero.
+priv fn weighted_step() -> blax.Graph fails { blax.Error } {
+    let local = blax.trace { mut g =>
+        let scale = g.input([8])
+        let w = g.input([3, 8])
+        let x = g.input([4, 8])
+        let target = g.input([4, 3])
+        let active = g.input([4, 1])
+        let (_, y) = layers(mut g, scale, w, x)
+        let err = g.sub(y, target)
+        let total = g.sum(g.mul(g.mul(err, err), active))
+        let count = g.sum(active)
+        let denominator = g.select(count, g.mul(count, g.scalar(3.0)), g.scalar(1.0))
+        [g.div(total, denominator)]
+    }?
+    let slope = local.grad()?
+    blax.trace { mut g =>
+        let args = [g.input(shape.clone()) for shape in local.input_shapes()]
+        let d = g.call(slope, args)
+        [g.sum(args[4]), g.call(local, args)[0], d[0], d[1]]
+    }?.simplify()?
+}
+
 priv fn export_modules(dir: str) needs { std.sys.Fs } fails { blax.Error, blax.HloError, std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let mse = loss()?
     let slope = mse.grad()?
     let single = inspect(mse, slope)?
     let step = update(mse, slope)?
+    let local = weighted_step()?
     for dots in [blax.DotType.F32, blax.DotType.BF16] {
         let tag = if dots == .F32 { "f32" } else { "bf16" }
         std.sys.write_text("$dir/$tag.mlir", single.stablehlo(dots)?)?
+        std.sys.write_text("$dir/$tag-replicas.mlir", local.weighted_mean_hlo(2, dots)?)?
         let lengths: Vec<u64> = [1, 8, 32]
         for n in lengths {
             std.sys.write_text("$dir/$tag-$n.mlir", step.masked_fold_hlo(n, dots)?)?
@@ -90,15 +116,29 @@ priv fn export_modules(dir: str) needs { std.sys.Fs } fails { blax.Error, blax.H
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let args = std.os.args()
     if args.len() != 1 {
-        std.sys.Stdio.eprintln("usage: blood run hlo.main -- OUTPUT_DIR")
+        std.sys.Stdio.eprintln("usage: blood run hlo.main -- OUTPUT_DIR | --graph-time")
         return 2
     }
     try {
-        export_modules(args[0])?
+        if args[0] == "--graph-time" { graph_time()? } else { export_modules(args[0])? }
         0
     } catch {
         std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot write $path"); 1 },
         blax.HloError.Unsupported { node, op } => { std.sys.Stdio.eprintln("node $node: ${std.text.show(op)}"); 1 },
         _ => { std.sys.Stdio.eprintln("invalid blax graph or fold signature"); 1 },
+    }
+}
+
+/// Build a fresh graph through textual IR, excluding the Blood build, process
+/// startup, file I/O, XLA compilation and execution. Print nanoseconds and bytes.
+priv fn graph_time() needs { std.sys.Stdio } fails { blax.Error, blax.HloError } {
+    for _ in 0..35 {
+        let start = std.perf.now_ns()
+        let mse = loss()?
+        let slope = mse.grad()?
+        let step = update(mse, slope)?
+        let text = step.masked_fold_hlo(32, .BF16)?
+        let elapsed = std.perf.now_ns() - start
+        std.sys.Stdio.eprintln("$elapsed ${text.len()}")
     }
 }
