@@ -16,5 +16,5 @@ test "delayed rounding cannot change a shared dot used inside the step" {
         let dot = g.matmul(g.input([2, 4]), g.input([4, 3]))
         [count, g.div(g.sum(dot), count), dot]
     }?
-    assert (try step.global_bf16_hlo(2, 2)) is .Err(.InvalidGradient)
+    assert (try step.global_bf16_hlo(2, 2, .AfterSum)) is .Err(.InvalidGradient)
 }

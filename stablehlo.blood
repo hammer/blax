@@ -4,6 +4,10 @@ namespace blax
 @derive(Copy, Eq, Show)
 pub enum DotType { F32, BF16, BF16ToF32 }
 
+/// Choose whether the all-reduced projection gradient is rounded before returning it in FP32.
+@derive(Copy, Eq, Show)
+pub enum GradientRounding { AfterSum, KeepFP32 }
+
 @derive(Show)
 pub enum HloError {
     Unsupported { node: u64, op: Op }
@@ -131,7 +135,7 @@ priv fn expression(mut s: str, id: u64, n: Node, f: Graph, dots: DotType, v: str
 priv enum Distribution {
     Local
     Weighted(u64)
-    Global { replicas: u64, dot: u64, gradient: u64 }
+    Global { replicas: u64, dot: u64, gradient: u64, rounding: GradientRounding }
 }
 
 priv fn hlo_body(f: Graph, dots: DotType, name: str, dist: Distribution) -> str fails { HloError } {
@@ -153,7 +157,7 @@ priv fn hlo_body(f: Graph, dots: DotType, name: str, dist: Distribution) -> str 
     let values = match dist {
         .Local => result_names(f),
         .Weighted(n) => weighted_outputs(mut s, f, n)?,
-        .Global { replicas, gradient, .. } => global_outputs(mut s, f, replicas, gradient),
+        .Global { replicas, gradient, rounding, .. } => global_outputs(mut s, f, replicas, gradient, rounding),
     }
     s.push("    return ${values} : ${result_types(f)}\n  }\n")
     s
@@ -279,14 +283,14 @@ pub fn Graph.weighted_mean_hlo(f: Graph, replicas: u64, dots: DotType) -> str fa
     "module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = $replicas : i32} {\n$body}\n"
 }
 
-priv fn global_outputs(mut s: str, f: Graph, replicas: u64, gradient: u64) -> str {
+priv fn global_outputs(mut s: str, f: Graph, replicas: u64, gradient: u64, rounding: GradientRounding) -> str {
     let results: Vec<str> = ["%v${f.outputs[0].id}"]
     for i in 1..f.outputs.len() {
         let id = f.outputs[i].id
         let shape = f.nodes[id].shape
         let t = ty(shape, "f32")
         replica_sum(mut s, "%sum$i", "%v$id", t, replicas)
-        if i == gradient {
+        if i == gradient && rounding == .AfterSum {
             let low = ty(shape, "bf16")
             s.push("    %rounded = stablehlo.convert %sum$i : ($t) -> $low\n")
             s.push("    %wide = stablehlo.convert %rounded : ($low) -> $t\n")
@@ -301,8 +305,10 @@ priv fn global_outputs(mut s: str, f: Graph, replicas: u64, gradient: u64) -> st
 /// Experimental BF16 projection rule. Output 0 must be the scalar sum node used
 /// as the loss denominator, shared by forward and backward. Replace that value
 /// with the replica sum before use. Sum all remaining outputs. Only the nominated
-/// terminal weight-gradient dot rounds to BF16 after its cross-replica sum.
-pub fn Graph.global_bf16_hlo(f: Graph, replicas: u64, gradient: u64) -> str fails { HloError } {
+/// terminal weight-gradient dot uses FP32 partials and optional post-sum rounding.
+pub fn Graph.global_bf16_hlo(
+    f: Graph, replicas: u64, gradient: u64, rounding: GradientRounding
+) -> str fails { HloError } {
     if replicas < 2 { fail HloError.InvalidReplicas }
     if gradient == 0 || gradient >= f.outputs.len() { fail HloError.InvalidGradient }
     let count = f.nodes[f.outputs[0].id]
@@ -318,7 +324,7 @@ pub fn Graph.global_bf16_hlo(f: Graph, replicas: u64, gradient: u64) -> str fail
     for i in 0..f.outputs.len() {
         if i != gradient && (f.outputs[i] == dot || f.outputs[i] == end) { fail HloError.InvalidGradient }
     }
-    let dist = Distribution.Global { replicas, dot: dot.id, gradient }
+    let dist = Distribution.Global { replicas, dot: dot.id, gradient, rounding }
     let body = hlo_body(f, .BF16, "public @main", dist)?
     "module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = $replicas : i32} {\n$body}\n"
 }
