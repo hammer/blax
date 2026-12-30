@@ -9,3 +9,12 @@ test "a projection that changes the state width cannot be iterated as a fold" {
     let f = trace { mut g => [g.matmul(g.input([4, 8]), g.input([8, 5]))] }?
     assert (try f.masked_fold_hlo(3, .BF16)) is .Err(.InvalidFold)
 }
+
+test "delayed rounding cannot change a shared dot used inside the step" {
+    let step = trace { mut g =>
+        let count = g.sum(g.input([4]))
+        let dot = g.matmul(g.input([2, 4]), g.input([4, 3]))
+        [count, g.div(g.sum(dot), count), dot]
+    }?
+    assert (try step.global_bf16_hlo(2, 2)) is .Err(.InvalidGradient)
+}

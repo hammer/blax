@@ -110,6 +110,7 @@ priv fn export_modules(dir: str) needs { std.sys.Fs } fails { blax.Error, blax.H
             std.sys.write_text("$dir/$tag-$n.mlir", step.masked_fold_hlo(n, dots)?)?
         }
     }
+    std.sys.write_text("$dir/bf16-global.mlir", local.global_bf16_hlo(2, 3)?)?
     std.sys.write_text("$dir/head.mlir", head()?.stablehlo(.F32)?)?
 }
 

@@ -1,8 +1,8 @@
 namespace blax
 
-/// Dots get the requested operand and result type. All other arithmetic and the ABI are FP32.
+/// Choose operand and result types for matrix products. Other arithmetic and the ABI are FP32.
 @derive(Copy, Eq, Show)
-pub enum DotType { F32, BF16 }
+pub enum DotType { F32, BF16, BF16ToF32 }
 
 @derive(Show)
 pub enum HloError {
@@ -11,6 +11,7 @@ pub enum HloError {
     InvalidFold
     InvalidWeight
     InvalidReplicas
+    InvalidGradient
 }
 
 priv fn dims(xs: Vec<u64>) -> str { std.text.join(["$d" for d in xs], ", ") }
@@ -43,7 +44,7 @@ priv fn dot_hlo(mut s: str, id: u64, f: Graph, n: Node, dots: DotType) {
     let rank = n.shape.len()
     let batch = dims([i for i in 0..rank - 2])
     let prefix = if rank == 2 { "" } else { "batching_dims = [$batch] x [$batch], " }
-    let dtype = if dots == .BF16 { "bf16" } else { "f32" }
+    let dtype = if dots != .F32 { "bf16" } else { "f32" }
     let inputs: Vec<str> = []
     let types: Vec<str> = []
     for i in 0..2 {
@@ -51,7 +52,7 @@ priv fn dot_hlo(mut s: str, id: u64, f: Graph, n: Node, dots: DotType) {
         let shape = f.nodes[a].shape
         let t = ty(shape, dtype)
         types.push(t.clone())
-        if dots == .BF16 {
+        if dots != .F32 {
             s.push("    %b${id}_$i = stablehlo.convert %v$a : (${ty(shape, "f32")}) -> $t\n")
             inputs.push("%b${id}_$i")
         } else {
@@ -59,18 +60,17 @@ priv fn dot_hlo(mut s: str, id: u64, f: Graph, n: Node, dots: DotType) {
         }
     }
     let product = if dots == .BF16 { "%dot$id" } else { "%v$id" }
-    let output = ty(n.shape, dtype)
+    let output = ty(n.shape, if dots == .BF16 { "bf16" } else { "f32" })
     s.push("    $product = stablehlo.dot_general ${std.text.join(inputs, ", ")}, ${prefix}contracting_dims = [${rank - 1}] x [${rank - 2}], precision = [DEFAULT, DEFAULT] : (${std.text.join(types, ", ")}) -> $output\n")
     if dots == .BF16 {
         s.push("    %v$id = stablehlo.convert $product : ($output) -> ${ty(n.shape, "f32")}\n")
     }
 }
 
-priv fn expression(mut s: str, id: u64, n: Node, f: Graph, dots: DotType) fails { HloError } {
+priv fn expression(mut s: str, id: u64, n: Node, f: Graph, dots: DotType, v: str) fails { HloError } {
     if n.op is .Input { .. } { return }
     if n.op is .MatMul { dot_hlo(mut s, id, f, n, dots); return }
     let t = ty(n.shape, "f32")
-    let v = "%v$id"
     let args = ["%v${a.id}" for a in n.args]
     let operands = std.text.join(args, ", ")
     let op = match n.op {
@@ -127,14 +127,33 @@ priv fn expression(mut s: str, id: u64, n: Node, f: Graph, dots: DotType) fails 
     }
 }
 
-priv fn hlo_body(f: Graph, dots: DotType, name: str, replicas: Option<u64>) -> str fails { HloError } {
+@derive(Copy)
+priv enum Distribution {
+    Local
+    Weighted(u64)
+    Global { replicas: u64, dot: u64, gradient: u64 }
+}
+
+priv fn hlo_body(f: Graph, dots: DotType, name: str, dist: Distribution) -> str fails { HloError } {
     if f.outputs.is_empty() { fail HloError.EmptyResult }
     let inputs = ["%v${a.id}: ${ty(f.nodes[a.id].shape, "f32")}" for a in f.inputs]
     let s = "  func.func $name(${std.text.join(inputs, ", ")}) -> (${result_types(f)}) {\n"
-    for id in 0..f.nodes.len() { expression(mut s, id, f.nodes[id], f, dots)? }
-    let values = match replicas {
-        .None => result_names(f),
-        .Some(n) => weighted_outputs(mut s, f, n)?,
+    for id in 0..f.nodes.len() {
+        let policy = dots
+        if dist is .Global { replicas, dot, .. } {
+            if id == f.outputs[0].id {
+                expression(mut s, id, f.nodes[id], f, dots, "%local_count")?
+                replica_sum(mut s, "%v$id", "%local_count", "tensor<f32>", replicas)
+                continue
+            }
+            if id == dot { policy = .BF16ToF32 }
+        }
+        expression(mut s, id, f.nodes[id], f, policy, "%v$id")?
+    }
+    let values = match dist {
+        .Local => result_names(f),
+        .Weighted(n) => weighted_outputs(mut s, f, n)?,
+        .Global { replicas, gradient, .. } => global_outputs(mut s, f, replicas, gradient),
     }
     s.push("    return ${values} : ${result_types(f)}\n  }\n")
     s
@@ -142,7 +161,7 @@ priv fn hlo_body(f: Graph, dots: DotType, name: str, replicas: Option<u64>) -> s
 
 /// Emit a single module from a blax graph. No tracing or differentiation happens in the host runtime.
 pub fn Graph.stablehlo(f: Graph, dots: DotType) -> str fails { HloError } {
-    let body = hlo_body(f, dots, "public @main", .None)?
+    let body = hlo_body(f, dots, "public @main", .Local)?
     "module {\n$body}\n"
 }
 
@@ -191,7 +210,7 @@ pub fn Graph.masked_fold_hlo(f: Graph, steps: u64, dots: DotType) -> str fails {
     params.push("%mask: tensor<${steps}xi1>")
     let out = result_types(f)
     let s = "module {\n"
-    s.push(hlo_body(f, dots, "private @step", .None)?)
+    s.push(hlo_body(f, dots, "private @step", .Local)?)
     s.push("  func.func public @main(${std.text.join(params, ", ")}) -> ($out) {\n")
     s.push("    %zero = stablehlo.constant dense<0> : tensor<i32>\n")
     s.push("    %loop:${k + 1} = stablehlo.while(${std.text.join(carry, ", ")}) : tensor<i32>, $out\n")
@@ -213,6 +232,13 @@ pub fn Graph.masked_fold_hlo(f: Graph, steps: u64, dots: DotType) -> str fails {
     s
 }
 
+priv fn replica_sum(mut s: str, name: str, val: str, t: str, replicas: u64) {
+    let group = dims([i for i in 0..replicas])
+    s.push("    $name = \"stablehlo.all_reduce\"($val) <{replica_groups = dense<[[$group]]> : tensor<1x${replicas}xi64>}> ({\n")
+    s.push("    ^bb0(%x: tensor<f32>, %y: tensor<f32>):\n      %a = stablehlo.add %x, %y : tensor<f32>\n")
+    s.push("      stablehlo.return %a : tensor<f32>\n    }) : ($t) -> $t\n")
+}
+
 // The step returns a nonnegative scalar weight, then local means. Reuse the same
 // denominator for the loss and the ordinary gradients. Zero-weight batches must
 // supply finite values. Custom gradients and metrics need separate reductions.
@@ -220,7 +246,6 @@ priv fn weighted_outputs(mut s: str, f: Graph, replicas: u64) -> str fails { Hlo
     if f.outputs.len() < 2 || !f.nodes[f.outputs[0].id].shape.is_empty() {
         fail HloError.InvalidWeight
     }
-    let group = dims([i for i in 0..replicas])
     let weight = f.outputs[0].id
     let results: Vec<str> = ["%sum0"]
     for i in 0..f.outputs.len() {
@@ -232,9 +257,7 @@ priv fn weighted_outputs(mut s: str, f: Graph, replicas: u64) -> str fails { Hlo
             s.push("    %weighted$i = stablehlo.multiply $val, %w$i : $t\n")
             val = "%weighted$i"
         }
-        s.push("    %sum$i = \"stablehlo.all_reduce\"($val) <{replica_groups = dense<[[$group]]> : tensor<1x${replicas}xi64>}> ({\n")
-        s.push("    ^bb0(%x: tensor<f32>, %y: tensor<f32>):\n      %a = stablehlo.add %x, %y : tensor<f32>\n")
-        s.push("      stablehlo.return %a : tensor<f32>\n    }) : ($t) -> $t\n")
+        replica_sum(mut s, "%sum$i", val, t, replicas)
         if i == 0 {
             s.push("    %zero = stablehlo.constant dense<0.0> : tensor<f32>\n    %one = stablehlo.constant dense<1.0> : tensor<f32>\n")
             s.push("    %pos = stablehlo.compare GT, %sum0, %zero, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>\n")
@@ -252,6 +275,50 @@ priv fn weighted_outputs(mut s: str, f: Graph, replicas: u64) -> str fails { Hlo
 /// holds the local weight on entry to the reduction and the global weight on return.
 pub fn Graph.weighted_mean_hlo(f: Graph, replicas: u64, dots: DotType) -> str fails { HloError } {
     if replicas < 2 { fail HloError.InvalidReplicas }
-    let body = hlo_body(f, dots, "public @main", .Some(replicas))?
+    let body = hlo_body(f, dots, "public @main", .Weighted(replicas))?
+    "module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = $replicas : i32} {\n$body}\n"
+}
+
+priv fn global_outputs(mut s: str, f: Graph, replicas: u64, gradient: u64) -> str {
+    let results: Vec<str> = ["%v${f.outputs[0].id}"]
+    for i in 1..f.outputs.len() {
+        let id = f.outputs[i].id
+        let shape = f.nodes[id].shape
+        let t = ty(shape, "f32")
+        replica_sum(mut s, "%sum$i", "%v$id", t, replicas)
+        if i == gradient {
+            let low = ty(shape, "bf16")
+            s.push("    %rounded = stablehlo.convert %sum$i : ($t) -> $low\n")
+            s.push("    %wide = stablehlo.convert %rounded : ($low) -> $t\n")
+            results.push("%wide")
+        } else {
+            results.push("%sum$i")
+        }
+    }
+    std.text.join(results, ", ")
+}
+
+/// Experimental BF16 projection rule. Output 0 must be the scalar sum node used
+/// as the loss denominator, shared by forward and backward. Replace that value
+/// with the replica sum before use. Sum all remaining outputs. Only the nominated
+/// terminal weight-gradient dot rounds to BF16 after its cross-replica sum.
+pub fn Graph.global_bf16_hlo(f: Graph, replicas: u64, gradient: u64) -> str fails { HloError } {
+    if replicas < 2 { fail HloError.InvalidReplicas }
+    if gradient == 0 || gradient >= f.outputs.len() { fail HloError.InvalidGradient }
+    let count = f.nodes[f.outputs[0].id]
+    if !count.shape.is_empty() || !(count.op is .Sum { .. }) { fail HloError.InvalidWeight }
+    let end = f.outputs[gradient]
+    let dot = if f.nodes[end.id].op is .Transpose { .. } { f.nodes[end.id].args[0] } else { end }
+    if !(f.nodes[dot.id].op is .MatMul) { fail HloError.InvalidGradient }
+    for i in 0..f.nodes.len() {
+        for arg in f.nodes[i].args {
+            if arg == end || (arg == dot && i != end.id) { fail HloError.InvalidGradient }
+        }
+    }
+    for i in 0..f.outputs.len() {
+        if i != gradient && (f.outputs[i] == dot || f.outputs[i] == end) { fail HloError.InvalidGradient }
+    }
+    let dist = Distribution.Global { replicas, dot: dot.id, gradient }
+    let body = hlo_body(f, .BF16, "public @main", dist)?
     "module attributes {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = $replicas : i32} {\n$body}\n"
 }
