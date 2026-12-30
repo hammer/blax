@@ -1,5 +1,7 @@
 # blax
 
+This fork adds an experimental [StableHLO path for XLA](hlo/README.md). The original Metal implementation and its measurements are described below.
+
 The upper part of [JAX](https://github.com/jax-ml/jax), written in [Blood](https://blood-lang.org): trace a function into a graph, then transform the graph with `grad`, `vmap` and `optimize`. A small compiler turns the graph into Metal shaders and runs it on the GPU of a Mac. There is no C, Objective-C or Swift in the project.
 
 On an M1 Max, blax trains the MNIST networks and the small [Pixel LM](#pixel-lm) faster than MLX. The [numbers](#numbers) below also compare matrix products with Apple's own.

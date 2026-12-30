@@ -1,0 +1,104 @@
+namespace hlo
+
+// FP32 RMS normalization and output-first projection, as in Levanter's native Llama.
+// The dot precision policy is applied by the emitter after graph differentiation.
+priv fn layers(mut g: blax.Builder, scale: blax.Var, w: blax.Var, x: blax.Var) -> (blax.Var, blax.Var) {
+    let squares = g.sum_axes(g.mul(x, x), [1])
+    let mean = g.div(g.reshape(squares, [4, 1]), g.scalar(8.0))
+    let inv = g.div(g.scalar(1.0), g.sqrt(g.add(mean, g.scalar(0.00001))))
+    let norm = g.mul(g.mul(x, inv), scale)
+    (norm, g.matmul(norm, g.transpose(w, [1, 0])))
+}
+
+priv fn loss() -> blax.Graph fails { blax.Error } {
+    blax.trace { mut g =>
+        let scale = g.input([8])
+        let w = g.input([3, 8])
+        let x = g.input([4, 8])
+        let target = g.input([4, 3])
+        let (_, y) = layers(mut g, scale, w, x)
+        let err = g.sub(y, target)
+        [g.div(g.sum(g.mul(err, err)), g.scalar(12.0))]
+    }?
+}
+
+priv fn inspect(mse: blax.Graph, slope: blax.Graph) -> blax.Graph fails { blax.Error } {
+    blax.trace { mut g =>
+        let scale = g.input([8])
+        let w = g.input([3, 8])
+        let x = g.input([4, 8])
+        let target = g.input([4, 3])
+        let (norm, y) = layers(mut g, scale, w, x)
+        let args: Vec<blax.Var> = [scale, w, x, target]
+        let out: Vec<blax.Var> = [norm, y, g.call(mse, args)[0]]
+        out.append_copy(g.call(slope, args))
+        out
+    }?.simplify()?
+}
+
+priv fn update(mse: blax.Graph, slope: blax.Graph) -> blax.Graph fails { blax.Error } {
+    blax.trace { mut g =>
+        let scale = g.input([8])
+        let w = g.input([3, 8])
+        let total = g.input([])
+        let args: Vec<blax.Var> = [scale, w, g.input([4, 8]), g.input([4, 3])]
+        let d = g.call(slope, args)
+        let rate = g.scalar(0.03)
+        [g.sub(scale, g.mul(rate, d[0])), g.sub(w, g.mul(rate, d[1])), g.add(total, g.call(mse, args)[0])]
+    }?.simplify()?
+}
+
+// A fixed-shape replay of the output head in Marin's Grug training oracle.
+// The caller supplies the five shifted one-hot labels and an all-zero final row.
+priv fn head() -> blax.Graph fails { blax.Error } {
+    let ce = blax.trace { mut g =>
+        let w = g.input([16, 8])
+        let x = g.input([6, 8])
+        let targets = g.input([6, 16])
+        let logits = g.matmul(x, g.transpose(w, [1, 0]))
+        let shifted = g.sub(logits, g.reshape(g.max_axes(logits, [1]), [6, 1]))
+        let log_sum = g.log(g.sum_axes(g.exp(shifted), [1]))
+        let log_probs = g.sub(shifted, g.reshape(log_sum, [6, 1]))
+        [g.div(g.neg(g.sum(g.mul(targets, log_probs))), g.scalar(5.0))]
+    }?
+    let slope = ce.grad()?
+    blax.trace { mut g =>
+        let w = g.input([16, 8])
+        let x = g.input([6, 8])
+        let args: Vec<blax.Var> = [w, x, g.input([6, 16])]
+        [g.matmul(x, g.transpose(w, [1, 0])), g.call(ce, args)[0], g.call(slope, args)[0]]
+    }?.simplify()?
+}
+
+priv fn export_modules(dir: str) needs { std.sys.Fs } fails { blax.Error, blax.HloError, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let mse = loss()?
+    let slope = mse.grad()?
+    let single = inspect(mse, slope)?
+    let step = update(mse, slope)?
+    for dots in [blax.DotType.F32, blax.DotType.BF16] {
+        let tag = if dots == .F32 { "f32" } else { "bf16" }
+        std.sys.write_text("$dir/$tag.mlir", single.stablehlo(dots)?)?
+        let lengths: Vec<u64> = [1, 8, 32]
+        for n in lengths {
+            std.sys.write_text("$dir/$tag-$n.mlir", step.masked_fold_hlo(n, dots)?)?
+        }
+    }
+    std.sys.write_text("$dir/head.mlir", head()?.stablehlo(.F32)?)?
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.eprintln("usage: blood run hlo.main -- OUTPUT_DIR")
+        return 2
+    }
+    try {
+        export_modules(args[0])?
+        0
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot write $path"); 1 },
+        blax.HloError.Unsupported { node, op } => { std.sys.Stdio.eprintln("node $node: ${std.text.show(op)}"); 1 },
+        _ => { std.sys.Stdio.eprintln("invalid blax graph or fold signature"); 1 },
+    }
+}

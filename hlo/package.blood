@@ -1,0 +1,6 @@
+Package {
+    name: "hlo"
+    version: "0.1.0"
+    entry: "hlo.main"
+    deps: [Dep { name: "blax" }]
+}

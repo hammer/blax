@@ -1,0 +1,11 @@
+namespace blax
+
+test "a lookup cannot silently become an ordinary tensor operation in StableHLO" {
+    let f = trace { mut g => [g.gather(g.input([5, 2]), g.input([2]))] }?
+    assert (try f.stablehlo(.F32)) is .Err(.Unsupported { node: 2, op: .Gather { .. } })
+}
+
+test "a projection that changes the state width cannot be iterated as a fold" {
+    let f = trace { mut g => [g.matmul(g.input([4, 8]), g.input([8, 5]))] }?
+    assert (try f.masked_fold_hlo(3, .BF16)) is .Err(.InvalidFold)
+}

@@ -1,0 +1,208 @@
+namespace blax
+
+/// Dots get the requested operand and result type. All other arithmetic and the ABI are FP32.
+@derive(Copy, Eq, Show)
+pub enum DotType { F32, BF16 }
+
+@derive(Show)
+pub enum HloError {
+    Unsupported { node: u64, op: Op }
+    EmptyResult
+    InvalidFold
+}
+
+priv fn dims(xs: Vec<u64>) -> str { std.text.join(["$d" for d in xs], ", ") }
+
+priv fn ty(shape: Vec<u64>, dtype: str) -> str {
+    let axes = std.text.join(["${n}x" for n in shape], "")
+    "tensor<$axes$dtype>"
+}
+
+priv fn result_types(f: Graph) -> str {
+    std.text.join([ty(f.nodes[v.id].shape, "f32") for v in f.outputs], ", ")
+}
+
+priv fn result_names(f: Graph) -> str {
+    std.text.join(["%v${v.id}" for v in f.outputs], ", ")
+}
+
+// Emit the rounded FP32 bits exactly, including signed zero and subnormals.
+priv fn hex32(x: f64) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+    let s = "0x"
+    let bits = x.to_f32().to_bits().to_u64()
+    for j in 0..8 {
+        s.push(digits[(bits >> (4 * (7 - j))) & 15])
+    }
+    s
+}
+
+priv fn dot_hlo(mut s: str, id: u64, f: Graph, n: Node, dots: DotType) {
+    let rank = n.shape.len()
+    let batch = dims([i for i in 0..rank - 2])
+    let prefix = if rank == 2 { "" } else { "batching_dims = [$batch] x [$batch], " }
+    let dtype = if dots == .BF16 { "bf16" } else { "f32" }
+    let inputs: Vec<str> = []
+    let types: Vec<str> = []
+    for i in 0..2 {
+        let a = n.args[i].id
+        let shape = f.nodes[a].shape
+        let t = ty(shape, dtype)
+        types.push(t.clone())
+        if dots == .BF16 {
+            s.push("    %b${id}_$i = stablehlo.convert %v$a : (${ty(shape, "f32")}) -> $t\n")
+            inputs.push("%b${id}_$i")
+        } else {
+            inputs.push("%v$a")
+        }
+    }
+    let product = if dots == .BF16 { "%dot$id" } else { "%v$id" }
+    let output = ty(n.shape, dtype)
+    s.push("    $product = stablehlo.dot_general ${std.text.join(inputs, ", ")}, ${prefix}contracting_dims = [${rank - 1}] x [${rank - 2}], precision = [DEFAULT, DEFAULT] : (${std.text.join(types, ", ")}) -> $output\n")
+    if dots == .BF16 {
+        s.push("    %v$id = stablehlo.convert $product : ($output) -> ${ty(n.shape, "f32")}\n")
+    }
+}
+
+priv fn expression(mut s: str, id: u64, n: Node, f: Graph, dots: DotType) fails { HloError } {
+    if n.op is .Input { .. } { return }
+    if n.op is .MatMul { dot_hlo(mut s, id, f, n, dots); return }
+    let t = ty(n.shape, "f32")
+    let v = "%v$id"
+    let args = ["%v${a.id}" for a in n.args]
+    let operands = std.text.join(args, ", ")
+    let op = match n.op {
+        .Add => "add",
+        .Sub => "subtract",
+        .Mul => "multiply",
+        .Div => "divide",
+        .Exp => "exponential",
+        .Log => "log",
+        .Sqrt => "sqrt",
+        .Neg => "negate",
+        .Tanh => "tanh",
+        _ => "",
+    }
+    if op != "" {
+        s.push("    $v = stablehlo.$op $operands : $t\n")
+        return
+    }
+    if n.op is .Const { value } {
+        if value.data.is_empty() || value.data.any({ x => x.to_bits() != value.data[0].to_bits() }) {
+            fail HloError.Unsupported { node: id, op: n.op.clone() }
+        }
+        s.push("    $v = stablehlo.constant dense<${hex32(value.data[0])}> : $t\n")
+        return
+    }
+    let shape = f.nodes[n.args[0].id].shape
+    let src = ty(shape, "f32")
+    match n.op {
+        .Reshape { .. } => s.push("    $v = stablehlo.reshape $operands : ($src) -> $t\n"),
+        .Transpose { perm } => s.push("    $v = stablehlo.transpose $operands, dims = [${dims(perm)}] : ($src) -> $t\n"),
+        .Broadcast { .. } => {
+            let axes = [i for i in (n.shape.len() - shape.len())..n.shape.len()]
+            s.push("    $v = stablehlo.broadcast_in_dim $operands, dims = [${dims(axes)}] : ($src) -> $t\n")
+        },
+        .Sum { axes } | .MaxOver { axes } => {
+            let sum = n.op is .Sum { .. }
+            let init = if sum { "0.0" } else { "0xFF800000" }
+            let reduce = if sum { "add" } else { "maximum" }
+            s.push("    %init$id = stablehlo.constant dense<$init> : tensor<f32>\n")
+            s.push("    $v = stablehlo.reduce($operands init: %init$id) applies stablehlo.$reduce across dimensions = [${dims(axes)}] : ($src, tensor<f32>) -> $t\n")
+        },
+        .Less => {
+            let pred = ty(n.shape, "i1")
+            s.push("    %lt$id = stablehlo.compare LT, $operands, FLOAT : ($t, $t) -> $pred\n")
+            s.push("    $v = stablehlo.convert %lt$id : ($pred) -> $t\n")
+        },
+        .Select => {
+            let pred = ty(n.shape, "i1")
+            s.push("    %z$id = stablehlo.constant dense<0.0> : $t\n")
+            s.push("    %p$id = stablehlo.compare NE, ${args[0]}, %z$id, FLOAT : ($t, $t) -> $pred\n")
+            s.push("    $v = stablehlo.select %p$id, ${args[1]}, ${args[2]} : $pred, $t\n")
+        },
+        _ => fail HloError.Unsupported { node: id, op: n.op.clone() },
+    }
+}
+
+priv fn hlo_body(f: Graph, dots: DotType, name: str) -> str fails { HloError } {
+    if f.outputs.is_empty() { fail HloError.EmptyResult }
+    let inputs = ["%v${a.id}: ${ty(f.nodes[a.id].shape, "f32")}" for a in f.inputs]
+    let s = "  func.func $name(${std.text.join(inputs, ", ")}) -> (${result_types(f)}) {\n"
+    for id in 0..f.nodes.len() { expression(mut s, id, f.nodes[id], f, dots)? }
+    s.push("    return ${result_names(f)} : ${result_types(f)}\n  }\n")
+    s
+}
+
+/// Emit a single module from a blax graph. No tracing or differentiation happens in the host runtime.
+pub fn Graph.stablehlo(f: Graph, dots: DotType) -> str fails { HloError } {
+    let body = hlo_body(f, dots, "public @main")?
+    "module {\n$body}\n"
+}
+
+// A sliced operand has shape [steps, ...]. Each iteration sees one element of that leading axis.
+priv fn slice_step(mut s: str, name: str, steps: u64, shape: Vec<u64>, dtype: str) {
+    let indices: Vec<str> = ["%i"]
+    let sizes: Vec<u64> = [1]
+    let full: Vec<u64> = [steps]
+    full.append_copy(shape)
+    let types: Vec<str> = [ty(full, dtype), "tensor<i32>"]
+    for d in shape {
+        indices.push("%zero")
+        types.push("tensor<i32>")
+        sizes.push(d)
+    }
+    let unit = ty(sizes, dtype)
+    s.push("      %row$name = stablehlo.dynamic_slice %$name, ${std.text.join(indices, ", ")}, sizes = [${dims(sizes)}] : (${std.text.join(types, ", ")}) -> $unit\n")
+    s.push("      %item$name = stablehlo.reshape %row$name : ($unit) -> ${ty(shape, dtype)}\n")
+}
+
+/// Fold a traced step over stacked inputs with a runtime boolean mask. The first k inputs
+/// are the initial state, where k is the number of outputs. The last argument is bool[steps].
+/// Lower a differentiated step here. This function does not differentiate through the fold.
+pub fn Graph.masked_fold_hlo(f: Graph, steps: u64, dots: DotType) -> str fails { HloError } {
+    let k = f.outputs.len()
+    if steps == 0 || steps > 2147483647 || k == 0 || k > f.inputs.len() { fail HloError.InvalidFold }
+    let params: Vec<str> = []
+    let carry: Vec<str> = ["%i = %zero"]
+    let args: Vec<str> = []
+    let types: Vec<str> = []
+    for i in 0..f.inputs.len() {
+        let shape = f.nodes[f.inputs[i].id].shape
+        types.push(ty(shape, "f32"))
+        if i < k {
+            if shape != f.nodes[f.outputs[i].id].shape { fail HloError.InvalidFold }
+            params.push("%arg$i: ${types[i]}")
+            carry.push("%c$i = %arg$i")
+            args.push("%c$i")
+        } else {
+            let full: Vec<u64> = [steps]
+            full.append_copy(shape)
+            params.push("%arg$i: ${ty(full, "f32")}")
+            args.push("%itemarg$i")
+        }
+    }
+    params.push("%mask: tensor<${steps}xi1>")
+    let out = result_types(f)
+    let s = "module {\n"
+    s.push(hlo_body(f, dots, "private @step")?)
+    s.push("  func.func public @main(${std.text.join(params, ", ")}) -> ($out) {\n")
+    s.push("    %zero = stablehlo.constant dense<0> : tensor<i32>\n")
+    s.push("    %loop:${k + 1} = stablehlo.while(${std.text.join(carry, ", ")}) : tensor<i32>, $out\n")
+    s.push("    cond {\n      %limit = stablehlo.constant dense<$steps> : tensor<i32>\n")
+    s.push("      %ok = stablehlo.compare LT, %i, %limit, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n")
+    s.push("      stablehlo.return %ok : tensor<i1>\n    } do {\n")
+    slice_step(mut s, "mask", steps, [], "i1")
+    s.push("      %new:$k = \"stablehlo.if\"(%itemmask) ({\n")
+    for i in k..f.inputs.len() {
+        slice_step(mut s, "arg$i", steps, f.nodes[f.inputs[i].id].shape, "f32")
+    }
+    s.push("      %step:$k = func.call @step(${std.text.join(args, ", ")}) : (${std.text.join(types, ", ")}) -> ($out)\n")
+    s.push("      stablehlo.return ${std.text.join(["%step#$i" for i in 0..k], ", ")} : $out\n")
+    s.push("      }, {\n        stablehlo.return ${std.text.join(["%c$i" for i in 0..k], ", ")} : $out\n")
+    s.push("      }) : (tensor<i1>) -> ($out)\n")
+    s.push("      %one = stablehlo.constant dense<1> : tensor<i32>\n      %next = stablehlo.add %i, %one : tensor<i32>\n")
+    s.push("      stablehlo.return %next, ${std.text.join(["%new#$i" for i in 0..k], ", ")} : tensor<i32>, $out\n    }\n")
+    s.push("    return ${std.text.join(["%loop#${i + 1}" for i in 0..k], ", ")} : $out\n  }\n}\n")
+    s
+}
